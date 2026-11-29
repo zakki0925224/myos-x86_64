@@ -1,4 +1,4 @@
-use crate::{print, theme::GLOBAL_THEME, util};
+use crate::{print, util};
 
 static LOGGER: SimpleLogger = SimpleLogger::new(LogLevel::max());
 
@@ -45,19 +45,6 @@ impl SimpleLogger {
             return;
         }
 
-        let fore_color = match level {
-            LogLevel::Error => GLOBAL_THEME.log.error,
-            LogLevel::Warn => GLOBAL_THEME.log.warn,
-            LogLevel::Info => GLOBAL_THEME.log.info,
-            LogLevel::Debug => GLOBAL_THEME.log.debug,
-            LogLevel::Trace => GLOBAL_THEME.log.trace,
-        };
-
-        print!(
-            "\x1b[38;2;{};{};{}m",
-            fore_color.r, fore_color.g, fore_color.b
-        );
-
         let uptime = util::time::global_uptime();
         if uptime.is_zero() {
             print!("[??????.???]");
@@ -72,7 +59,7 @@ impl SimpleLogger {
             print!("{}@{}:{}: ", file, line, col);
         }
 
-        print!("{:?}\x1b[39m\n", args);
+        print!("{:?}\n", args);
     }
 }
 

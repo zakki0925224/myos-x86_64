@@ -34,8 +34,8 @@ impl PipeBuffer {
         self.write_closed = false;
     }
 
-    pub fn clear(&mut self) {
-        *self = Self::default();
+    pub fn discard_data(&mut self) {
+        self.buf.clear();
     }
 
     pub fn readable(&self) -> bool {

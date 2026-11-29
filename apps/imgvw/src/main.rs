@@ -129,6 +129,9 @@ pub unsafe fn _start() {
             frame.draw(&mut eg_fb).unwrap();
 
             unsafe { sys_sleep(FRAME_DELAY_MS) };
+            if window_close_requested() {
+                unsafe { exit(0) };
+            }
         }
     }
 }

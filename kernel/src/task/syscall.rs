@@ -21,8 +21,7 @@ use crate::{
     graphics::{
         draw::Draw,
         fb,
-        multi_layer::{self, LayerId},
-        window_manager,
+        multi_layer::{self, LayerId, LayerSource},
     },
     kerror, kinfo,
     mem::bitmap,
@@ -30,20 +29,23 @@ use crate::{
     task::{self, *},
     util,
 };
-use alloc::{boxed::Box, vec::Vec};
-use common::geometry::{Point, Size};
+use alloc::vec::Vec;
+use common::{
+    geometry::{Point, Size},
+    graphic_info::PixelFormat,
+};
 use core::{arch::naked_asm, net::Ipv4Addr, slice, time::Duration};
 use libc_rs::*;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u32)]
 enum IomsgCommand {
-    RemoveComponent = IOMSG_CMD_REMOVE_COMPONENT,
-    CreateComponentWindow = IOMSG_CMD_CREATE_COMPONENT_WINDOW,
-    CreateComponentImage = IOMSG_CMD_CREATE_COMPONENT_IMAGE,
+    RemoveLayer = IOMSG_CMD_REMOVE_LAYER,
     CreateLayer = IOMSG_CMD_CREATE_LAYER,
     MoveLayer = IOMSG_CMD_MOVE_LAYER,
     GetScreenSize = IOMSG_CMD_GET_SCREEN_SIZE,
+    RaiseLayer = IOMSG_CMD_RAISE_LAYER,
+    ClaimLayerManager = IOMSG_CMD_CLAIM_LAYER_MANAGER,
 }
 
 trait IomsgHeaderExt {
@@ -66,12 +68,12 @@ impl IomsgHeaderExt for iomsg_header {
 
     fn cmd(&self) -> Result<IomsgCommand> {
         match self.cmd_id {
-            IOMSG_CMD_REMOVE_COMPONENT => Ok(IomsgCommand::RemoveComponent),
-            IOMSG_CMD_CREATE_COMPONENT_WINDOW => Ok(IomsgCommand::CreateComponentWindow),
-            IOMSG_CMD_CREATE_COMPONENT_IMAGE => Ok(IomsgCommand::CreateComponentImage),
+            IOMSG_CMD_REMOVE_LAYER => Ok(IomsgCommand::RemoveLayer),
             IOMSG_CMD_CREATE_LAYER => Ok(IomsgCommand::CreateLayer),
             IOMSG_CMD_MOVE_LAYER => Ok(IomsgCommand::MoveLayer),
             IOMSG_CMD_GET_SCREEN_SIZE => Ok(IomsgCommand::GetScreenSize),
+            IOMSG_CMD_RAISE_LAYER => Ok(IomsgCommand::RaiseLayer),
+            IOMSG_CMD_CLAIM_LAYER_MANAGER => Ok(IomsgCommand::ClaimLayerManager),
             _ => Err(Error::InvalidData.with_context("syscall command ID")),
         }
     }
@@ -759,6 +761,7 @@ fn sys_free(ptr: *const u8) -> Result<()> {
     let end = start.offset(mem_frame.frame_size());
     task::scheduler::with_current_resource(|r| unsafe { r.page_table.unmap(start, end) })?;
 
+    multi_layer::detach_sources_in(start, mem_frame.frame_size())?;
     bitmap::dealloc_mem_frame(mem_frame)?;
 
     Ok(())
@@ -835,14 +838,28 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
             let msg = unsafe { &*(msgbuf as *const iomsg_create_layer) };
 
             let size = Size::new(msg.width as usize, msg.height as usize);
-            let pixels = unsafe {
-                slice::from_raw_parts(msg.framebuf as *const u32, size.width * size.height)
+            let source = if msg.flags & LAYER_FLAG_LIVE != 0 {
+                Some(validate_layer_source(
+                    size,
+                    msg.pixel_format,
+                    msg.framebuf as u64,
+                )?)
+            } else {
+                None
             };
 
             let mut layer =
                 multi_layer::create_layer(Point::new(msg.x as usize, msg.y as usize), size)?;
             layer.always_on_top = msg.flags & LAYER_FLAG_ALWAYS_ON_TOP != 0;
-            unsafe { layer.copy_from_slice_u32(pixels)? };
+
+            if source.is_some() {
+                layer.source = source;
+            } else {
+                let pixels = unsafe {
+                    slice::from_raw_parts(msg.framebuf as *const u32, size.width * size.height)
+                };
+                unsafe { layer.copy_from_slice_u32(pixels)? };
+            }
 
             let layer_id = layer.id;
             multi_layer::push_layer(layer)?;
@@ -853,7 +870,7 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
             write_iomsg_reply(
                 replymsgbuf,
                 replymsgbuf_len,
-                iomsg_reply_create_component {
+                iomsg_reply_create_layer {
                     header: reply_header,
                     layer_id: layer_id.get() as i32,
                 },
@@ -863,13 +880,38 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
             check_iomsg_payload::<iomsg_move_layer>(header)?;
             let msg = unsafe { &*(msgbuf as *const iomsg_move_layer) };
 
-            let layer_id = resolve_owned_layer_id(msg.layer_id)?;
+            let layer_id = resolve_controllable_layer_id(msg.layer_id)?;
             multi_layer::move_layer(layer_id, Point::new(msg.x as usize, msg.y as usize))?;
 
             write_iomsg_reply(
                 replymsgbuf,
                 replymsgbuf_len,
                 iomsg_header::new(IomsgCommand::MoveLayer, 0),
+            )?;
+        }
+        IomsgCommand::RaiseLayer => {
+            check_iomsg_payload::<iomsg_raise_layer>(header)?;
+            let msg = unsafe { &*(msgbuf as *const iomsg_raise_layer) };
+
+            let layer_id = resolve_controllable_layer_id(msg.layer_id)?;
+            multi_layer::bring_layer_to_front(layer_id)?;
+
+            write_iomsg_reply(
+                replymsgbuf,
+                replymsgbuf_len,
+                iomsg_header::new(IomsgCommand::RaiseLayer, 0),
+            )?;
+        }
+        IomsgCommand::ClaimLayerManager => {
+            check_iomsg_payload::<iomsg_claim_layer_manager>(header)?;
+            let current = task::scheduler::current_task_id()
+                .ok_or(Error::NotFound.with_context("current task"))?;
+            multi_layer::claim_manager(current, |id| task::scheduler::task_snapshot(id).is_some())?;
+
+            write_iomsg_reply(
+                replymsgbuf,
+                replymsgbuf_len,
+                iomsg_header::new(IomsgCommand::ClaimLayerManager, 0),
             )?;
         }
         IomsgCommand::GetScreenSize => {
@@ -888,7 +930,7 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
                 },
             )?;
         }
-        IomsgCommand::RemoveComponent => {
+        IomsgCommand::RemoveLayer => {
             let layer_id: i32 = unsafe { *(msgbuf.add(offset) as *const i32) };
             offset += size_of::<i32>();
 
@@ -899,13 +941,11 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
             }
 
             let layer_id = resolve_owned_layer_id(layer_id)?;
-            if window_manager::remove_component(layer_id).is_err() {
-                multi_layer::remove_layer(layer_id)?;
-            }
+            multi_layer::remove_layer(layer_id)?;
             task::scheduler::with_current_resource(|r| r.layer_ids.retain(|id| *id != layer_id))?;
 
             // reply
-            let reply_header = iomsg_header::new(IomsgCommand::RemoveComponent, 0);
+            let reply_header = iomsg_header::new(IomsgCommand::RemoveLayer, 0);
             if replymsgbuf_len < size_of::<iomsg_header>() {
                 return Err(Error::InvalidBufferSize {
                     required: size_of::<iomsg_header>(),
@@ -917,101 +957,6 @@ fn sys_iomsg(msgbuf: *const u8, replymsgbuf: *mut u8, replymsgbuf_len: usize) ->
             unsafe {
                 let reply_header_ptr = replymsgbuf as *mut iomsg_header;
                 reply_header_ptr.write(reply_header);
-            }
-        }
-        IomsgCommand::CreateComponentWindow => {
-            let x_pos: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let y_pos: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let width: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let height: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let title_ptr = unsafe { msgbuf.add(offset) };
-
-            let xy = Point::new(x_pos, y_pos);
-            let wh = Size::new(width, height);
-            let title = unsafe { util::cstring::from_cstring_ptr(title_ptr) };
-            offset += title.len() + 1; // null terminator
-
-            let actual = offset - size_of::<iomsg_header>();
-            let required = header.payload_size as usize;
-            if required != actual {
-                return Err(Error::InvalidBufferSize { required, actual }.into());
-            }
-
-            let layer_id = window_manager::create_window(title, xy, wh)?;
-            task::scheduler::with_current_resource(|r| r.layer_ids.push(layer_id))?;
-
-            // reply
-            let reply_header =
-                iomsg_header::new(IomsgCommand::CreateComponentWindow, size_of::<u64>() as u32);
-            if replymsgbuf_len < size_of::<iomsg_header>() + reply_header.payload_size as usize {
-                return Err(Error::InvalidBufferSize {
-                    required: size_of::<iomsg_header>() + reply_header.payload_size as usize,
-                    actual: replymsgbuf_len,
-                }
-                .into());
-            }
-
-            unsafe {
-                let reply_header_ptr = replymsgbuf as *mut iomsg_header;
-                reply_header_ptr.write(reply_header);
-                let reply_wd = layer_id.get() as u64;
-                (replymsgbuf.add(size_of::<iomsg_header>()) as *mut u64).write(reply_wd);
-            }
-        }
-        IomsgCommand::CreateComponentImage => {
-            let layer_id: i32 = unsafe { *(msgbuf.add(offset) as *const i32) };
-            offset += size_of::<i32>();
-            offset += 4; // padding
-            let image_width: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let image_height: usize = unsafe { *(msgbuf.add(offset) as *const usize) };
-            offset += size_of::<usize>();
-            let pixel_format: u8 = unsafe { *msgbuf.add(offset) };
-            offset += size_of::<u8>();
-            offset += 7; // padding
-            let framebuf_ptr = unsafe { *(msgbuf.add(offset) as *const usize) } as *const u8;
-            offset += size_of::<usize>();
-
-            let actual = offset - size_of::<iomsg_header>();
-            let required = header.payload_size as usize;
-            if actual != required {
-                return Err(Error::InvalidBufferSize { required, actual }.into());
-            }
-
-            let layer_id = resolve_owned_layer_id(layer_id)?;
-            let wh = Size::new(image_width, image_height);
-            let framebuf_virt_addr: VirtualAddress = (framebuf_ptr as u64).into();
-
-            let image = window_manager::components::Image::create_and_push_from_framebuf(
-                Point::default(),
-                wh,
-                framebuf_virt_addr,
-                pixel_format.into(),
-            )?;
-            let new_layer_id = window_manager::add_component_to_window(layer_id, Box::new(image))?;
-
-            // reply
-            let reply_header =
-                iomsg_header::new(IomsgCommand::CreateComponentImage, size_of::<i32>() as u32);
-
-            let required = size_of::<iomsg_header>() + reply_header.payload_size as usize;
-            if replymsgbuf_len < required {
-                return Err(Error::InvalidBufferSize {
-                    required,
-                    actual: replymsgbuf_len,
-                }
-                .into());
-            }
-
-            unsafe {
-                let reply_header_ptr = replymsgbuf as *mut iomsg_header;
-                reply_header_ptr.write(reply_header);
-                (replymsgbuf.add(size_of::<iomsg_header>()) as *mut i32)
-                    .write(new_layer_id.get() as i32);
             }
         }
     }
@@ -1403,6 +1348,35 @@ fn resolve_owned_layer_id(layer_id: i32) -> Result<LayerId> {
     owned
         .then_some(id)
         .ok_or(Error::NotFound.with_context("layer id"))
+}
+
+fn resolve_controllable_layer_id(layer_id: i32) -> Result<LayerId> {
+    if task::scheduler::current_task_id().is_some_and(multi_layer::is_manager) {
+        return LayerId::try_new(layer_id);
+    }
+    resolve_owned_layer_id(layer_id)
+}
+
+fn validate_layer_source(size: Size, pixel_format: u8, framebuf: u64) -> Result<LayerSource> {
+    let format = match pixel_format {
+        0 => PixelFormat::Rgb,
+        1 => PixelFormat::Bgr,
+        2 => PixelFormat::Bgra,
+        _ => return Err(Error::InvalidData.with_context("pixel format")),
+    };
+    let len = size
+        .width
+        .checked_mul(size.height)
+        .and_then(|n| n.checked_mul(LayerSource::bytes_per_pixel(format)))
+        .ok_or(Error::InvalidData.with_context("layer size"))?;
+    let addr: VirtualAddress = framebuf.into();
+
+    let owned = task::scheduler::with_current_resource(|r| r.owns_alloc_range(addr, len))?;
+    if !owned {
+        return Err(Error::InvalidData.with_context("layer framebuf"));
+    }
+
+    Ok(LayerSource { addr, format })
 }
 
 fn read_blocking(fd_num: FileDescriptorNumber, buf_len: usize) -> Result<Vec<u8>> {

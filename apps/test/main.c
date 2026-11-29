@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <syscalls.h>
+#include <window.h>
 
 #define FIFO_PATH "/fifo-test"
 
@@ -366,6 +368,76 @@ int test_poll() {
     return 0;
 }
 
+static void fill_bgra(uint32_t* buf, size_t n, uint32_t color) {
+    for (size_t i = 0; i < n; i++) {
+        buf[i] = color;
+    }
+}
+
+static int expect(const char* name, int ok) {
+    printf("layer: %s: %s\n", name, ok ? "ok" : "NG");
+    return ok ? 0 : 1;
+}
+
+int test_layer() {
+    const size_t w = 200, h = 150;
+    uint32_t* buf = malloc(w * h * 4);
+    uint32_t stack_buf[16];
+    int fails = 0;
+
+    if (buf == NULL) {
+        printf("layer: malloc failed\n");
+        return 1;
+    }
+
+    fill_bgra(buf, w * h, 0x00ff0000);
+    int id = create_live_layer(100, 100, w, h, PIXEL_FORMAT_BGRA, buf, 0);
+    fails += expect("create live", id >= 0);
+    if (id < 0) {
+        return 1;
+    }
+
+    sys_sleep(1000);
+    fill_bgra(buf, w * h, 0x0000ff00);
+    sys_sleep(1000);
+
+    fails += expect("raise own", raise_layer(id) == 0);
+    fails += expect("move own", move_layer(id, 150, 150) == 0);
+    fails += expect("move unowned", move_layer(0, 0, 0) == -1);
+    fails += expect("raise unowned", raise_layer(0) == -1);
+    fails += expect("claim while wm runs", claim_layer_manager() == -1);
+    fails += expect("reject stack buf", create_live_layer(0, 0, 4, 4, PIXEL_FORMAT_BGRA, stack_buf, 0) == -1);
+    fails += expect("reject bad format", create_live_layer(0, 0, 4, 4, 9, buf, 0) == -1);
+    fails += expect("reject oversize", create_live_layer(0, 0, w * 100, h, PIXEL_FORMAT_BGRA, buf, 0) == -1);
+
+    fill_bgra(buf, w * h, 0x000000ff);
+    sys_sleep(1000);
+
+    fails += expect("remove", remove_layer(id) == 0);
+    free(buf);
+    printf("layer: %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
+int test_window() {
+    const size_t w = 160, h = 120;
+    uint32_t* buf = malloc(w * h * 4);
+    if (buf == NULL) {
+        return 1;
+    }
+    fill_bgra(buf, w * h, 0x00ff00ff);
+
+    component_descriptor* win = create_component_window("test window", 300, 200, w + 8, h + 29);
+    if (win == NULL || create_component_image(win, w, h, PIXEL_FORMAT_BGRA, buf) == NULL) {
+        printf("window: create failed\n");
+        return 1;
+    }
+
+    printf("window: created, exiting in 3s without cleanup\n");
+    sys_sleep(3000);
+    return 0;
+}
+
 typedef struct {
     const char* name;
     int (*func)(void);
@@ -380,6 +452,8 @@ static const test_case tests[] = {
     {"fork", test_fork},
     {"sleep", test_sleep},
     {"poll", test_poll},
+    {"layer", test_layer},
+    {"window", test_window},
 };
 
 int main(int argc, const char* argv[]) {

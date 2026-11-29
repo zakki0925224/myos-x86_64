@@ -1,11 +1,12 @@
 use crate::{
     arch::VirtualAddress,
     error::{Error, Result},
-    graphics::{color::ColorCode, draw::Draw, multi_layer::Layer},
+    graphics::{draw::Draw, multi_layer::Layer},
     sync::mutex::Mutex,
 };
 use alloc::vec::Vec;
 use common::{
+    color::ColorCode,
     geometry::{Point, Rect, Size},
     graphic_info::{GraphicInfo, PixelFormat},
 };

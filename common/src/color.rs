@@ -1,4 +1,4 @@
-use common::graphic_info::PixelFormat;
+use crate::graphic_info::PixelFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]

@@ -678,23 +678,24 @@ impl VirtualFileSystem {
             }
         }
 
-        if remaining == 0 {
-            if self.is_linked(file_id) {
-                if let Ok(pipe) = self.pipe_mut(file_id) {
-                    pipe.clear();
-                }
-            } else {
-                self.files.remove(&file_id);
-            }
-            return;
-        }
-
         // last write end closed: readers now see EOF
         if matches!(pipe_end, Some(PipeEnd::Write)) && remaining_writers == 0 {
             if let Ok(pipe) = self.pipe_mut(file_id) {
                 pipe.close_write();
             }
-            scheduler::wake(WaitKey::Pipe(file_id));
+            if remaining > 0 {
+                scheduler::wake(WaitKey::Pipe(file_id));
+            }
+        }
+
+        if remaining == 0 {
+            if self.is_linked(file_id) {
+                if let Ok(pipe) = self.pipe_mut(file_id) {
+                    pipe.discard_data();
+                }
+            } else {
+                self.files.remove(&file_id);
+            }
         }
     }
 
@@ -1057,12 +1058,13 @@ pub fn read_file(fd_num: FileDescriptorNumber, buf_len: usize) -> Result<Vec<u8>
     let (outcome, nonblock) = {
         let mut vfs = VFS.spin_lock();
         let nonblock = vfs.file_desc(fd_num)?.nonblock;
-        (vfs.read_file(fd_num, buf_len)?, nonblock)
+        (vfs.read_file(fd_num, buf_len), nonblock)
     };
 
     let res = match outcome {
-        ReadOutcome::Data(bytes) => Ok(bytes),
-        ReadOutcome::Device { dev, offset } => dev.read(offset, buf_len).map(|bytes| {
+        Err(err) => Err(err),
+        Ok(ReadOutcome::Data(bytes)) => Ok(bytes),
+        Ok(ReadOutcome::Device { dev, offset }) => dev.read(offset, buf_len).map(|bytes| {
             let mut vfs = VFS.spin_lock();
             if let Ok(desc) = vfs.file_desc_mut(fd_num) {
                 desc.offset = offset.saturating_add(bytes.len());

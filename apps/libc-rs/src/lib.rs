@@ -236,6 +236,14 @@ impl Fd {
         Ok(len as usize)
     }
 
+    pub fn write(&self, buf: &[u8]) -> Result<usize> {
+        let len = unsafe { sys_write(self.0, buf.as_ptr() as *const _, buf.len() as _) };
+        if len < 0 {
+            return Err(LibcError::Failed);
+        }
+        Ok(len as usize)
+    }
+
     pub fn read_events<T: Copy>(&self, buf: &mut [T]) -> Result<usize> {
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
@@ -253,6 +261,38 @@ impl Fd {
             revents: 0,
         }
     }
+}
+
+// window events
+#[cfg(not(feature = "kernel"))]
+pub fn window_close_requested() -> bool {
+    let mut event: wm_event = unsafe { core::mem::zeroed() };
+    let mut requested = false;
+    while unsafe { get_window_event(&mut event) } == 1 {
+        if event.type_ == WM_EVENT_CLOSE {
+            requested = true;
+        }
+    }
+    requested
+}
+
+// named pipe
+#[cfg(not(feature = "kernel"))]
+pub fn mkfifo(path: &str) -> Result<()> {
+    let path = CString::from_str(path).unwrap();
+    if unsafe { sys_mkfifo(path.as_ptr()) } < 0 {
+        return Err(LibcError::Failed);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "kernel"))]
+pub fn unlink(path: &str) -> Result<()> {
+    let path = CString::from_str(path).unwrap();
+    if unsafe { sys_unlink(path.as_ptr()) } < 0 {
+        return Err(LibcError::Failed);
+    }
+    Ok(())
 }
 
 // poll
@@ -322,10 +362,72 @@ impl Layer {
         Ok(Self(id))
     }
 
-    pub fn move_to(&self, x: usize, y: usize) -> Result<()> {
-        if unsafe { move_layer(self.0, x as _, y as _) } < 0 {
+    /// # Safety
+    /// `framebuf` must be a heap buffer of `width * height` pixels that outlives the layer.
+    pub unsafe fn create_live(
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        pixel_format: u8,
+        framebuf: *const u8,
+        always_on_top: bool,
+    ) -> Result<Self> {
+        let flags = if always_on_top {
+            LAYER_FLAG_ALWAYS_ON_TOP
+        } else {
+            0
+        };
+        let id = unsafe {
+            create_live_layer(
+                x as _,
+                y as _,
+                width as _,
+                height as _,
+                pixel_format,
+                framebuf as *const _,
+                flags,
+            )
+        };
+        if id < 0 {
             return Err(LibcError::Failed);
         }
-        Ok(())
+        Ok(Self(id))
     }
+
+    pub fn id(&self) -> i32 {
+        self.0
+    }
+
+    pub fn move_to(&self, x: usize, y: usize) -> Result<()> {
+        move_layer_by_id(self.0, x, y)
+    }
+
+    pub fn raise(&self) -> Result<()> {
+        raise_layer_by_id(self.0)
+    }
+}
+
+#[cfg(not(feature = "kernel"))]
+pub fn move_layer_by_id(layer_id: i32, x: usize, y: usize) -> Result<()> {
+    if unsafe { move_layer(layer_id, x as _, y as _) } < 0 {
+        return Err(LibcError::Failed);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "kernel"))]
+pub fn raise_layer_by_id(layer_id: i32) -> Result<()> {
+    if unsafe { raise_layer(layer_id) } < 0 {
+        return Err(LibcError::Failed);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "kernel"))]
+pub fn become_layer_manager() -> Result<()> {
+    if unsafe { claim_layer_manager() } < 0 {
+        return Err(LibcError::Failed);
+    }
+    Ok(())
 }

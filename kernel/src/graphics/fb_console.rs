@@ -1,5 +1,4 @@
 use super::{
-    color::ColorCode,
     fb,
     font::FONT,
     multi_layer::{self, LayerId},
@@ -7,10 +6,12 @@ use super::{
 use crate::{
     error::Result,
     sync::mutex::Mutex,
-    theme::GLOBAL_THEME,
     util::ansi::{AnsiColor, AnsiEscapeStream, AnsiEvent, CsiSequence, SgrAttr},
 };
-use common::geometry::{Point, Rect, Size};
+use common::{
+    color::ColorCode,
+    geometry::{Point, Rect, Size},
+};
 
 const TAB_WIDTH: usize = 8;
 
@@ -73,12 +74,6 @@ impl FrameBufferConsole {
         self.cursor_y = 2;
 
         self.fill(self.back_color)?;
-
-        for (i, color) in GLOBAL_THEME.console.palette.iter().enumerate() {
-            let rect = Rect::new(i * 20, 0, 20, 20);
-            self.draw_rect(rect, *color)?;
-        }
-
         Ok(())
     }
 

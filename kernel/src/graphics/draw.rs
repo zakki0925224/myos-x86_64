@@ -1,5 +1,6 @@
-use super::{color::ColorCode, font::FONT};
+use super::font::FONT;
 use crate::error::Result;
+use common::color::ColorCode;
 use common::geometry::{Point, Rect, Size};
 use common::graphic_info::PixelFormat;
 

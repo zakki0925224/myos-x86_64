@@ -13,5 +13,6 @@ initramfs/doom1.wad
 
 *.elf
 *.o
+*.d
 *.so
 *.a

@@ -6,7 +6,8 @@ MAIN_OBJ := main.o
 LIB_WITH_MAIN := libc_with_main.a
 
 CC := gcc
-CFLAGS := -Werror -g -m64 -nostdlib -fno-builtin -fno-stack-protector -std=c11 -mcmodel=large -mstackrealign
+CFLAGS := -Werror -g -m64 -nostdlib -fno-builtin -fno-stack-protector -std=c11 -mcmodel=large -mstackrealign -MMD -MP
+DEP_FILES := $(OBJ_FILES:.o=.d) $(MAIN_OBJ:.o=.d)
 
 $(LIB_FILE): $(OBJ_FILES)
 	ar rcs $@ $^
@@ -22,8 +23,10 @@ app: $(LIB_WITH_MAIN)
 	$(CC) -c $< -o $@ $(CFLAGS)
 
 clean:
-	rm -f $(OBJ_FILES) $(MAIN_OBJ) $(LIB_FILE) $(LIB_WITH_MAIN)
+	rm -f $(OBJ_FILES) $(MAIN_OBJ) $(DEP_FILES) $(LIB_FILE) $(LIB_WITH_MAIN)
 
 all: $(LIB_FILE)
+
+-include $(DEP_FILES)
 
 .PHONY: clean all app

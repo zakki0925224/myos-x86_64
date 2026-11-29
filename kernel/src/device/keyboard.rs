@@ -6,7 +6,7 @@ use crate::{
     sync::mutex::Mutex,
     task::{scheduler, WaitKey},
     util::{
-        keyboard::key_event::*,
+        keyboard::{key_event::*, scan_code::KeyCode},
         slice::Sliceable,
     },
 };
@@ -16,6 +16,34 @@ use libc_rs::key_event;
 const NAME: &str = "keyboard";
 const QUEUE_CAPACITY: usize = 256;
 
+macro_rules! assert_key_codes {
+    ($($code:ident = $libc:ident),* $(,)?) => {
+        $(const _: () = assert!(KeyCode::$code as u32 == libc_rs::$libc);)*
+    };
+}
+
+assert_key_codes! {
+    Esc = KEY_CODE_ESC,
+    F1 = KEY_CODE_F1,
+    F12 = KEY_CODE_F12,
+    Insert = KEY_CODE_INSERT,
+    PageDown = KEY_CODE_PAGE_DOWN,
+    CursorRight = KEY_CODE_CURSOR_RIGHT,
+    CursorLeft = KEY_CODE_CURSOR_LEFT,
+    CursorDown = KEY_CODE_CURSOR_DOWN,
+    CursorUp = KEY_CODE_CURSOR_UP,
+    LCtrl = KEY_CODE_LCTRL,
+    LAlt = KEY_CODE_LALT,
+    Space = KEY_CODE_SPACE,
+    RAlt = KEY_CODE_RALT,
+    RCtrl = KEY_CODE_RCTRL,
+    LShift = KEY_CODE_LSHIFT,
+    Tab = KEY_CODE_TAB,
+    Backspace = KEY_CODE_BACKSPACE,
+    Enter = KEY_CODE_ENTER,
+    RShift = KEY_CODE_RSHIFT,
+}
+
 static KEYBOARD_DRIVER: Mutex<KeyboardDriver> = Mutex::new(KeyboardDriver::new());
 
 unsafe impl Sliceable for key_event {}
@@ -24,6 +52,7 @@ struct KeyboardDriver {
     queue: VecDeque<KeyEvent>,
     read_queue: VecDeque<key_event>,
     is_opened: bool,
+    is_grabbed: bool, // events go to the reader only, not to the TTY
 }
 
 impl KeyboardDriver {
@@ -32,6 +61,7 @@ impl KeyboardDriver {
             queue: VecDeque::new(),
             read_queue: VecDeque::new(),
             is_opened: false,
+            is_grabbed: false,
         }
     }
 }
@@ -70,7 +100,17 @@ impl Driver for KeyboardDriver {
 
     fn close(&mut self) -> Result<()> {
         self.is_opened = false;
+        self.is_grabbed = false;
         self.read_queue.clear();
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        match data.trim_ascii() {
+            b"grab" => self.is_grabbed = true,
+            b"release" => self.is_grabbed = false,
+            _ => return Err(Error::InvalidData.with_context("keyboard control")),
+        }
         Ok(())
     }
 
@@ -120,7 +160,9 @@ pub fn push_key_event(event: KeyEvent) -> Result<()> {
             });
         }
 
-        driver.queue.push_back(event);
+        if !driver.is_grabbed {
+            driver.queue.push_back(event);
+        }
         opened
     };
 

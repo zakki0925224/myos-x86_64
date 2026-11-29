@@ -196,5 +196,8 @@ pub unsafe fn _start() {
 
     loop {
         sys_sleep(IDLE_SLEEP_MS);
+        if window_close_requested() {
+            exit(0);
+        }
     }
 }

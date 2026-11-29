@@ -2,12 +2,15 @@ use crate::{
     arch::VirtualAddress,
     device::{DeviceInfo, Driver},
     error::Result,
-    graphics::{color::ColorCode, font::FONT},
+    graphics::font::FONT,
     kinfo,
     sync::mutex::Mutex,
 };
 use alloc::fmt;
-use common::graphic_info::{GraphicInfo, PixelFormat};
+use common::{
+    color::ColorCode,
+    graphic_info::{GraphicInfo, PixelFormat},
+};
 use core::fmt::Write;
 
 const BACK_COLOR: ColorCode = ColorCode::BLACK;

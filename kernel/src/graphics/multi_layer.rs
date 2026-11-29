@@ -1,6 +1,7 @@
 use super::{draw::Draw, fb};
-use crate::{error::Result, sync::mutex::Mutex};
+use crate::{arch::VirtualAddress, error::Result, sync::mutex::Mutex, task::TaskId};
 use alloc::vec::Vec;
+use common::color::ColorCode;
 use common::geometry::{Point, Rect, Size};
 use common::graphic_info::PixelFormat;
 use core::{
@@ -9,11 +10,13 @@ use core::{
 };
 
 static LAYER_MAN: Mutex<LayerManager> = Mutex::new(LayerManager::new());
+static MANAGER_TASK: Mutex<Option<TaskId>> = Mutex::new(None);
 
 #[derive(Debug)]
 pub enum LayerError {
     OutsideBufferArea { layer_id: usize, point: Point },
     InvalidLayerId(Option<usize>),
+    ManagerAlreadyClaimed(TaskId),
 }
 
 impl core::fmt::Display for LayerError {
@@ -32,6 +35,9 @@ impl core::fmt::Display for LayerError {
             Self::InvalidLayerId(None) => {
                 write!(f, "Invalid layer ID number")
             }
+            Self::ManagerAlreadyClaimed(id) => {
+                write!(f, "Layer manager is already claimed by task {}", id)
+            }
         }
     }
 }
@@ -40,7 +46,6 @@ impl core::fmt::Display for LayerError {
 pub struct LayerInfo {
     pub pos: Point,
     pub size: Size,
-    pub format: PixelFormat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +77,21 @@ impl LayerId {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LayerSource {
+    pub addr: VirtualAddress,
+    pub format: PixelFormat,
+}
+
+impl LayerSource {
+    pub fn bytes_per_pixel(format: PixelFormat) -> usize {
+        match format {
+            PixelFormat::Rgb | PixelFormat::Bgr => 3,
+            PixelFormat::Bgra => 4,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Layer {
     pub id: LayerId,
@@ -84,6 +104,7 @@ pub struct Layer {
     dirty_rect: Option<Rect>,
     pos_moved: bool,
     old_pos: Option<Point>,
+    pub source: Option<LayerSource>,
 }
 
 impl Draw for Layer {
@@ -143,7 +164,36 @@ impl Layer {
             dirty_rect: None,
             pos_moved: false,
             old_pos: None,
+            source: None,
         }
+    }
+
+    fn refresh_from_source(&mut self) {
+        let Some(LayerSource { addr, format }) = self.source else {
+            return;
+        };
+
+        let pixels = self.size.width * self.size.height;
+        let bytes = LayerSource::bytes_per_pixel(format);
+        let src: &[u8] = unsafe { core::slice::from_raw_parts(addr.as_ptr(), pixels * bytes) };
+
+        let direct_copy = format == PixelFormat::Bgra
+            && matches!(self.format, PixelFormat::Bgr | PixelFormat::Bgra);
+        if direct_copy {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    self.buf.as_mut_ptr() as *mut u8,
+                    pixels * bytes,
+                );
+            }
+        } else {
+            for (dst, px) in self.buf.iter_mut().zip(src.chunks_exact(bytes)) {
+                *dst = ColorCode::from_pixel_data(px, format).to_color_code(self.format);
+            }
+        }
+
+        self.set_dirty(true);
     }
 
     pub fn move_to(&mut self, point: Point) {
@@ -163,7 +213,6 @@ impl Layer {
         LayerInfo {
             pos: self.pos,
             size: self.size,
-            format: self.format,
         }
     }
 }
@@ -258,7 +307,26 @@ impl LayerManager {
             .ok_or(LayerError::InvalidLayerId(Some(layer_id.0)).into())
     }
 
+    fn detach_sources_in(&mut self, start: VirtualAddress, len: usize) {
+        let start = start.get();
+        let end = start + len as u64;
+        for layer in &mut self.layers {
+            if let Some(src) = layer.source {
+                let addr = src.addr.get();
+                if start <= addr && addr < end {
+                    layer.source = None;
+                }
+            }
+        }
+    }
+
     fn draw_to_frame_buf(&mut self) -> Result<()> {
+        for layer in &mut self.layers {
+            if !layer.disabled {
+                layer.refresh_from_source();
+            }
+        }
+
         let mut invalid_rect: Option<Rect> = None;
 
         for layer in &self.layers {
@@ -358,6 +426,28 @@ pub fn move_layer(layer_id: LayerId, to_pos: Point) -> Result<()> {
 
 pub fn remove_layer(layer_id: LayerId) -> Result<()> {
     LAYER_MAN.try_lock()?.remove_layer(layer_id)
+}
+
+pub fn detach_sources_in(start: VirtualAddress, len: usize) -> Result<()> {
+    LAYER_MAN.try_lock()?.detach_sources_in(start, len);
+    Ok(())
+}
+
+pub fn claim_manager(task_id: TaskId, is_alive: impl Fn(TaskId) -> bool) -> Result<()> {
+    let mut manager = MANAGER_TASK.spin_lock();
+
+    if let Some(id) = *manager {
+        if id != task_id && is_alive(id) {
+            return Err(LayerError::ManagerAlreadyClaimed(id).into());
+        }
+    }
+
+    *manager = Some(task_id);
+    Ok(())
+}
+
+pub fn is_manager(task_id: TaskId) -> bool {
+    *MANAGER_TASK.spin_lock() == Some(task_id)
 }
 
 pub fn bring_layer_to_front(layer_id: LayerId) -> Result<()> {

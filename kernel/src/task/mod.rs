@@ -13,10 +13,7 @@ use crate::{
         path::Path,
         vfs::{self, *},
     },
-    graphics::{
-        multi_layer::{self, LayerId},
-        window_manager,
-    },
+    graphics::multi_layer::{self, LayerId},
     kdebug,
     mem::bitmap::{self, MemoryFrame},
     util,
@@ -80,6 +77,11 @@ pub(crate) struct TaskResource {
 
 impl Drop for TaskResource {
     fn drop(&mut self) {
+        // destroy all created windows
+        for layer_id in self.layer_ids.iter() {
+            let _ = multi_layer::remove_layer(*layer_id);
+        }
+
         if let Some(kernel_stack) = self.kernel_stack.take() {
             bitmap::dealloc_mem_frame(kernel_stack).unwrap();
         }
@@ -98,13 +100,6 @@ impl Drop for TaskResource {
 
         for frame in self.alloc_frames.drain(..) {
             bitmap::dealloc_mem_frame(frame).unwrap();
-        }
-
-        // destroy all created windows
-        for layer_id in self.layer_ids.iter() {
-            if window_manager::remove_component(*layer_id).is_err() {
-                let _ = multi_layer::remove_layer(*layer_id);
-            }
         }
 
         // close all opened files
@@ -176,6 +171,17 @@ impl TaskResource {
 
     pub fn owns_layer_id(&self, layer_id: LayerId) -> bool {
         self.layer_ids.contains(&layer_id)
+    }
+
+    pub fn owns_alloc_range(&self, start: VirtualAddress, len: usize) -> bool {
+        let start = start.get();
+        let Some(end) = start.checked_add(len as u64) else {
+            return false;
+        };
+        self.alloc_frames.iter().any(|f| {
+            let f_start = f.frame_start_virt_addr().get();
+            f_start <= start && end <= f_start + f.frame_size() as u64
+        })
     }
 }
 

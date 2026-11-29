@@ -22,21 +22,19 @@ mod port;
 mod sync;
 mod task;
 mod test;
-mod theme;
 mod util;
 
 use crate::{
     arch::x86_64::{self, *},
     error::Result,
-    graphics::{multi_layer, window_manager},
+    graphics::multi_layer,
     task::{
         async_task::{self, Priority, TimeoutFuture},
         exec, scheduler, syscall,
     },
-    theme::GLOBAL_THEME,
 };
 use alloc::vec::Vec;
-use common::boot_info::BootInfo;
+use common::{boot_info::BootInfo, color::ColorCode};
 use core::time::Duration;
 
 #[macro_use]
@@ -69,17 +67,14 @@ pub extern "sysv64" fn kernel_main(boot_info: &BootInfo) -> ! {
     // initialize frame buffer, console
     graphics::init(
         &boot_info.graphic_info,
-        GLOBAL_THEME.console.back,
-        GLOBAL_THEME.console.fore,
+        ColorCode::BLACK,
+        ColorCode::new_rgb(0xaa, 0xaa, 0xaa),
     )
     .unwrap();
 
     // initialize graphics shadow buffer and layer manager
     graphics::enable_shadow_buf().unwrap();
     graphics::init_layer_man(&boot_info.graphic_info).unwrap();
-
-    // initialize window manager
-    graphics::init_window_man().unwrap();
 
     // initialize ACPI
     acpi::init(boot_info.rsdp_virt_addr.unwrap().into()).unwrap();
@@ -205,8 +200,6 @@ async fn graphics() {
 
     loop {
         let timeout = TimeoutFuture::new(FRAME_INTERVAL);
-        let _ = window_manager::flush_components();
-        async_task::exec_yield().await;
         let _ = multi_layer::draw_to_frame_buf();
         timeout.await;
     }

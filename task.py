@@ -215,13 +215,14 @@ def build():
         f"git submodule update --init --recursive -- ':!{THIRD_PARTY_DIR}/{QEMU_DIR}'"
     )
 
+    _build_cozette()
+
     if not is_kernel_test:
         if USE_OWN_QEMU:
             _build_qemu()
 
         _build_apps()
 
-    _build_cozette()
     _build_bootloader()
     _build_kernel()
 
