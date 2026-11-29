@@ -52,6 +52,17 @@ pub enum CsiSequence {
     ClearRowAfterCursor,
     ClearRowBeforeCursor,
     ClearRowAll,
+    InsertChars(u32),
+    DeleteChars(u32),
+    EraseChars(u32),
+    InsertLines(u32),
+    DeleteLines(u32),
+    CursorRow(u32),
+    SetScrollRegion { top: u32, bottom: u32 }, // 0 = default
+    SaveCursor,
+    RestoreCursor,
+    TabClear(u32),
+    DecPrivateMode { mode: u32, set: bool },
     Sgr(CsiParams),
 }
 
@@ -64,8 +75,17 @@ pub enum AnsiColor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SgrAttr {
     Reset,
+    Bold,
+    Faint,
+    Underline,
+    Blink,
     Reverse,
     Hidden,
+    NormalIntensity,
+    NoUnderline,
+    NoBlink,
+    NoReverse,
+    NoHidden,
     Fore(AnsiColor),
     Back(AnsiColor),
     DefaultFore,
@@ -122,8 +142,17 @@ impl Iterator for SgrIter<'_> {
 
         let attr = match code {
             0 => SgrAttr::Reset,
+            1 => SgrAttr::Bold,
+            2 => SgrAttr::Faint,
+            4 | 21 => SgrAttr::Underline,
+            5 | 6 => SgrAttr::Blink,
             7 => SgrAttr::Reverse,
             8 => SgrAttr::Hidden,
+            22 => SgrAttr::NormalIntensity,
+            24 => SgrAttr::NoUnderline,
+            25 => SgrAttr::NoBlink,
+            27 => SgrAttr::NoReverse,
+            28 => SgrAttr::NoHidden,
             30..=37 => SgrAttr::Fore(AnsiColor::Indexed((code - 30) as u8)),
             40..=47 => SgrAttr::Back(AnsiColor::Indexed((code - 40) as u8)),
             90..=97 => SgrAttr::Fore(AnsiColor::Indexed((code - 90 + 8) as u8)),
@@ -146,6 +175,7 @@ impl Iterator for SgrIter<'_> {
 pub enum AnsiEvent {
     Print,
     Consumed,
+    Esc(char), // final byte of a 2-byte ESC sequence
     Csi(CsiSequence),
 }
 
@@ -160,6 +190,8 @@ pub struct AnsiEscapeStream {
     state: EscState,
     params: CsiParams,
     ignore: bool,
+    private: Option<char>,
+    intermediate: bool,
 }
 
 impl AnsiEscapeStream {
@@ -168,6 +200,8 @@ impl AnsiEscapeStream {
             state: EscState::Normal,
             params: CsiParams::new(),
             ignore: false,
+            private: None,
+            intermediate: false,
         }
     }
 
@@ -176,23 +210,42 @@ impl AnsiEscapeStream {
             EscState::Normal => match c {
                 '\x1b' => {
                     self.state = EscState::Esc;
+                    self.intermediate = false;
                     AnsiEvent::Consumed
                 }
                 '\0'..='\x1f' | '\x7f' => AnsiEvent::Consumed,
                 _ => AnsiEvent::Print,
             },
-            EscState::Esc => {
-                match c {
-                    '[' => {
-                        self.state = EscState::Csi;
-                        self.params = CsiParams::new();
-                        self.ignore = false;
-                    }
-                    '\x1b' => (),
-                    _ => self.state = EscState::Normal, // 2-byte ESC sequences are ignored
+            EscState::Esc => match c {
+                '[' if !self.intermediate => {
+                    self.state = EscState::Csi;
+                    self.params = CsiParams::new();
+                    self.ignore = false;
+                    self.private = None;
+                    AnsiEvent::Consumed
                 }
-                AnsiEvent::Consumed
-            }
+                '\x1b' => {
+                    self.intermediate = false;
+                    AnsiEvent::Consumed
+                }
+                ' '..='/' => {
+                    self.intermediate = true; // e.g. charset designation "ESC ( B"
+                    AnsiEvent::Consumed
+                }
+                '0'..='~' => {
+                    self.state = EscState::Normal;
+                    if self.intermediate {
+                        AnsiEvent::Consumed
+                    } else {
+                        AnsiEvent::Esc(c)
+                    }
+                }
+                '\0'..='\x1f' => AnsiEvent::Consumed,
+                _ => {
+                    self.state = EscState::Normal;
+                    AnsiEvent::Consumed
+                }
+            },
             EscState::Csi => self.push_csi(c),
         }
     }
@@ -218,7 +271,8 @@ impl AnsiEscapeStream {
                     self.ignore = true;
                 }
             }
-            ':' | '<'..='?' | ' '..='/' => self.ignore = true, // sub-params, private markers, intermediates
+            '<'..='?' if p.len == 0 && self.private.is_none() => self.private = Some(c),
+            ':' | '<'..='?' | ' '..='/' => self.ignore = true, // sub-params, intermediates
             '\x1b' => self.state = EscState::Esc,
             '@'..='~' => {
                 self.state = EscState::Normal;
@@ -239,6 +293,20 @@ impl AnsiEscapeStream {
         let p = &self.params;
         let n = p.get_or(0, 1);
 
+        if let Some(marker) = self.private {
+            return match (marker, final_byte) {
+                ('?', 'h') => Some(CsiSequence::DecPrivateMode {
+                    mode: p.get(0),
+                    set: true,
+                }),
+                ('?', 'l') => Some(CsiSequence::DecPrivateMode {
+                    mode: p.get(0),
+                    set: false,
+                }),
+                _ => None,
+            };
+        }
+
         let seq = match final_byte {
             'A' => CsiSequence::CursorUp(n),
             'B' => CsiSequence::CursorDown(n),
@@ -246,7 +314,8 @@ impl AnsiEscapeStream {
             'D' => CsiSequence::CursorLeft(n),
             'E' => CsiSequence::CursorNextLineHead(n),
             'F' => CsiSequence::CursorPrevLineHead(n),
-            'G' => CsiSequence::CursorColumn(n),
+            'G' | '`' => CsiSequence::CursorColumn(n),
+            'd' => CsiSequence::CursorRow(n),
             'H' | 'f' => CsiSequence::CursorPosition {
                 row: p.get_or(0, 1),
                 col: p.get_or(1, 1),
@@ -265,6 +334,18 @@ impl AnsiEscapeStream {
             },
             'S' => CsiSequence::ScrollUp(n),
             'T' => CsiSequence::ScrollDown(n),
+            '@' => CsiSequence::InsertChars(n),
+            'P' => CsiSequence::DeleteChars(n),
+            'X' => CsiSequence::EraseChars(n),
+            'L' => CsiSequence::InsertLines(n),
+            'M' => CsiSequence::DeleteLines(n),
+            'r' => CsiSequence::SetScrollRegion {
+                top: p.get(0),
+                bottom: p.get(1),
+            },
+            's' => CsiSequence::SaveCursor,
+            'u' => CsiSequence::RestoreCursor,
+            'g' => CsiSequence::TabClear(p.get(0)),
             'm' => CsiSequence::Sgr(*p),
             _ => return None,
         };
@@ -315,8 +396,33 @@ fn test_unknown_and_private() {
     let mut stream = AnsiEscapeStream::new();
     assert_eq!(push_str(&mut stream, "\x1b[3~"), AnsiEvent::Consumed);
     assert_eq!(stream.push('a'), AnsiEvent::Print);
-    assert_eq!(push_str(&mut stream, "\x1b[?25l"), AnsiEvent::Consumed);
+    assert_eq!(
+        push_str(&mut stream, "\x1b[?25l"),
+        AnsiEvent::Csi(CsiSequence::DecPrivateMode {
+            mode: 25,
+            set: false
+        })
+    );
     assert_eq!(stream.push('a'), AnsiEvent::Print);
+    assert_eq!(push_str(&mut stream, "\x1b[>0c"), AnsiEvent::Consumed);
+    assert_eq!(stream.push('a'), AnsiEvent::Print);
+}
+
+#[test_case]
+fn test_esc() {
+    let mut stream = AnsiEscapeStream::new();
+    assert_eq!(push_str(&mut stream, "\x1b7"), AnsiEvent::Esc('7'));
+    assert_eq!(push_str(&mut stream, "\x1bM"), AnsiEvent::Esc('M'));
+    assert_eq!(push_str(&mut stream, "\x1b(B"), AnsiEvent::Consumed);
+    assert_eq!(stream.push('B'), AnsiEvent::Print);
+    assert_eq!(
+        push_str(&mut stream, "\x1b[2;20r"),
+        AnsiEvent::Csi(CsiSequence::SetScrollRegion { top: 2, bottom: 20 })
+    );
+    assert_eq!(
+        push_str(&mut stream, "\x1b[3P"),
+        AnsiEvent::Csi(CsiSequence::DeleteChars(3))
+    );
 }
 
 #[test_case]
@@ -328,7 +434,7 @@ fn test_sgr() {
     };
 
     let mut it = p.sgr();
-    assert_eq!(it.next(), Some(SgrAttr::Unsupported(1)));
+    assert_eq!(it.next(), Some(SgrAttr::Bold));
     assert_eq!(it.next(), Some(SgrAttr::Fore(AnsiColor::Indexed(1))));
     assert_eq!(it.next(), Some(SgrAttr::Fore(AnsiColor::Rgb(10, 20, 30))));
     assert_eq!(it.next(), Some(SgrAttr::Back(AnsiColor::Indexed(200))));

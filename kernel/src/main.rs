@@ -27,7 +27,7 @@ mod util;
 use crate::{
     arch::x86_64::{self, *},
     error::Result,
-    graphics::multi_layer,
+    graphics::{fb_console, multi_layer},
     task::{
         async_task::{self, Priority, TimeoutFuture},
         exec, scheduler, syscall,
@@ -200,6 +200,7 @@ async fn graphics() {
 
     loop {
         let timeout = TimeoutFuture::new(FRAME_INTERVAL);
+        let _ = fb_console::blink_cursor();
         let _ = multi_layer::draw_to_frame_buf();
         timeout.await;
     }

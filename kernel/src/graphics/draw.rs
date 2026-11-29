@@ -133,10 +133,17 @@ pub trait Draw {
             let src_buf_ptr = buf_ptr.add(src_point.y * res.width + src_point.x);
             let dst_buf_ptr = buf_ptr.add(dst_point.y * res.width + dst_point.x);
 
-            for i in 0..size.height {
+            let copy_line = |i: usize| {
                 let src_line_ptr = src_buf_ptr.add(i * res.width);
                 let dst_line_ptr = dst_buf_ptr.add(i * res.width);
                 src_line_ptr.copy_to(dst_line_ptr, size.width);
+            };
+
+            // overlapping copy downward must go bottom-up
+            if dst_point.y > src_point.y {
+                (0..size.height).rev().for_each(copy_line);
+            } else {
+                (0..size.height).for_each(copy_line);
             }
         }
 
