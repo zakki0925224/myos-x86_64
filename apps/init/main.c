@@ -23,11 +23,10 @@ typedef struct {
 static service_t services[MAX_SERVICES];
 static int service_count = 0;
 
-static void load_default_services(void) {
-    service_count = 1;
-    strncpy(services[0].name, "sh", NAME_MAX_LEN - 1);
-    strncpy(services[0].cmd, "/mnt/initramfs/apps/bin/sh /mnt/initramfs/apps/bin", CMD_MAX_LEN - 1);
-    services[0].required = 1;
+static void halt(void) {
+    while (1) {
+        sleep(1);
+    }
 }
 
 static int load_services_from_lua(const char* path) {
@@ -106,8 +105,8 @@ static int load_services_from_lua(const char* path) {
 
 int main(int argc, char* argv[]) {
     if (load_services_from_lua(RC_LUA_PATH) != 0) {
-        printf("init: falling back to default service list\n");
-        load_default_services();
+        printf("init: failed to load services from %s, halting\n", RC_LUA_PATH);
+        halt();
     }
 
     for (int i = 0; i < service_count; i++) {
@@ -143,9 +142,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    while (1) {
-        sleep(1);
-    }
-
+    halt();
     return 0;
 }
